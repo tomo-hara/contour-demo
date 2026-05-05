@@ -1,25 +1,18 @@
-#pragma once
-#include <opencv2/opencv.hpp>
+#ifndef IMAGE_PROCESSOR_H
+#define IMAGE_PROCESSOR_H
+
+#include <opencv2/core.hpp>
 #include <string>
 
 class ImageProcessor {
 public:
-    // 로드 / 저장
-    bool        load(const std::string& path);
-    bool        save(const std::string& path);
+    static cv::Mat load(const std::string& path);
+    static bool save(const std::string& path, const cv::Mat& image);
 
-    // 처리 함수
-    cv::Mat     toBinary(int threshold = 128);
-    cv::Mat     convolve(const cv::Mat& kernel);
-    cv::Mat     toGrayscale();
-    cv::Mat     edgeDetect(); // Canny
-
-    // 현재 이미지 반환
-    cv::Mat     getOriginal() const { return m_original; }
-    cv::Mat     getResult()   const { return m_result; }
-    bool        isLoaded()    const { return !m_original.empty(); }
-
-private:
-    cv::Mat m_original;
-    cv::Mat m_result;
+    static cv::Mat toGrayscale(const cv::Mat& src);
+    static cv::Mat toBinary(const cv::Mat& src, int threshold);
+    static cv::Mat convolve(const cv::Mat& src, const cv::Mat& kernel);
+    static cv::Mat edgeDetect(const cv::Mat& src, int threshold);
 };
+
+#endif
