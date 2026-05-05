@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(ImageProcessor VERSION 1.0 LANGUAGES CXX)
 
+# Global standard: C++17 (required by Qt6).
+# The Pure-C++ algorithm translation unit is forced to C++98 below
+# via set_source_files_properties().
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -25,16 +28,34 @@ set(SOURCES
     src/main.cpp
     src/MainWindow.cpp
     src/ImageProcessor.cpp
+    src/PureCV.cpp
 )
 
 set(HEADERS
     src/MainWindow.h
     src/ImageProcessor.h
+    src/PureCV.h
 )
 
 qt_add_executable(ImageProcessor
     ${SOURCES}
     ${HEADERS}
+)
+
+# Force the pure-C++ algorithm file to be compiled as strict C++98.
+#
+# CMake's per-source CXX_STANDARD property is unreliable in some
+# generator/version combinations (the global CXX_STANDARD wins), so
+# we additionally inject the flag directly. -Wno-deprecated silences
+# warnings that fire on perfectly legal C++98 idioms when mixed with
+# the modern toolchain headers.
+set_source_files_properties(src/PureCV.cpp PROPERTIES
+    CXX_STANDARD 98
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+    # Strict C++98: any post-98 feature is a hard error.
+    # -Wno-deprecated silences libc++ noise that fires on legal C++98.
+    COMPILE_OPTIONS "-std=c++98;-Wno-deprecated;-Werror=c++11-extensions;-Werror=c++14-extensions;-Werror=c++17-extensions"
 )
 
 target_link_libraries(ImageProcessor

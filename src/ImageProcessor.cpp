@@ -1,7 +1,11 @@
 #include "ImageProcessor.h"
 
+#include "PureCV.h"
+
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+
+#include <vector>
 
 cv::Mat ImageProcessor::load(const std::string& path) {
     return cv::imread(path, cv::IMREAD_UNCHANGED);
@@ -63,4 +67,102 @@ cv::Mat ImageProcessor::edgeDetect(const cv::Mat& src, int threshold) {
     cv::Mat edges;
     cv::Canny(blurred, edges, static_cast<double>(low), static_cast<double>(high));
     return edges;
+}
+
+cv::Mat ImageProcessor::contourFindHullOpenCV(const cv::Mat& src, int threshold) {
+    if (src.empty()) {
+        return cv::Mat();
+    }
+
+    // 1) Gray + Gaussian blur to suppress noise.
+    cv::Mat gray = toGrayscale(src);
+    cv::Mat blurred;
+    cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 0.0);
+
+    // 2) Binary mask (foreground = bright). Use INV when threshold is
+    // very low so the user can still see something on dark-on-light
+    // images, but stick to the literal threshold by default.
+    cv::Mat binary;
+    cv::threshold(blurred, binary, static_cast<double>(threshold), 255.0,
+                  cv::THRESH_BINARY);
+
+    // 3) findContours (RETR_EXTERNAL, simple chain approx).
+    std::vector<std::vector<cv::Point> > contours;
+    cv::findContours(binary, contours, cv::RETR_EXTERNAL,
+                     cv::CHAIN_APPROX_SIMPLE);
+
+    // 4) Build a BGR canvas from the source.
+    cv::Mat display;
+    if (src.channels() == 1) {
+        cv::cvtColor(src, display, cv::COLOR_GRAY2BGR);
+    } else if (src.channels() == 4) {
+        cv::cvtColor(src, display, cv::COLOR_BGRA2BGR);
+    } else {
+        display = src.clone();
+    }
+
+    // 5) For each contour: draw it (green) + convex hull (red).
+    int kept = 0;
+    for (size_t i = 0; i < contours.size(); ++i) {
+        const std::vector<cv::Point>& cnt = contours[i];
+        const double area = cv::contourArea(cnt);
+        if (area < 30.0) {
+            continue;
+        }
+        ++kept;
+
+        std::vector<std::vector<cv::Point> > one;
+        one.push_back(cnt);
+        cv::drawContours(display, one, 0, cv::Scalar(0, 255, 0), 2,
+                         cv::LINE_AA);
+
+        std::vector<cv::Point> hull;
+        cv::convexHull(cnt, hull);
+        std::vector<std::vector<cv::Point> > hullVec;
+        hullVec.push_back(hull);
+        cv::drawContours(display, hullVec, 0, cv::Scalar(0, 0, 255), 2,
+                         cv::LINE_AA);
+    }
+
+    cv::putText(display,
+                "OpenCV: findContours + convexHull (n=" +
+                    std::to_string(kept) + ")",
+                cv::Point(10, 24), cv::FONT_HERSHEY_SIMPLEX, 0.6,
+                cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+    return display;
+}
+
+cv::Mat ImageProcessor::contourBoundingRectPureCpp(const cv::Mat& src,
+                                                   int threshold) {
+    if (src.empty()) {
+        return cv::Mat();
+    }
+
+    // Pack the input into a tightly-packed BGR / Gray buffer so the
+    // pure-C++98 module never depends on cv::Mat striding.
+    cv::Mat bgr;
+    if (src.channels() == 1) {
+        cv::cvtColor(src, bgr, cv::COLOR_GRAY2BGR);
+    } else if (src.channels() == 4) {
+        cv::cvtColor(src, bgr, cv::COLOR_BGRA2BGR);
+    } else {
+        bgr = src.clone();
+    }
+    if (!bgr.isContinuous()) {
+        bgr = bgr.clone();
+    }
+
+    purecv::ImageU8 input;
+    input.rows = bgr.rows;
+    input.cols = bgr.cols;
+    input.channels = 3;
+    input.data.assign(bgr.data, bgr.data + (bgr.rows * bgr.cols * 3));
+
+    purecv::ImageU8 out = purecv::contourBoundingRectLSM(input, threshold);
+
+    cv::Mat result(out.rows, out.cols, CV_8UC3);
+    if (!out.data.empty()) {
+        std::memcpy(result.data, &out.data[0], out.data.size());
+    }
+    return result;
 }

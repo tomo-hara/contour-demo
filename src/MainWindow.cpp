@@ -79,6 +79,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     opCombo_->addItem("Binary");
     opCombo_->addItem("Convolve (Sharpen)");
     opCombo_->addItem("Edge Detect");
+    opCombo_->addItem("Contour (OpenCV: FindContours + ConvexHull)");
+    opCombo_->addItem("Contour (Pure C++98: BoundingRect + Bilinear + LSM)");
 
     thresholdSlider_ = new QSlider(Qt::Horizontal, this);
     thresholdSlider_->setRange(0, 255);
@@ -172,6 +174,12 @@ void MainWindow::onApply() {
     }
     case 3:
         resultImage_ = ImageProcessor::edgeDetect(originalImage_, threshold);
+        break;
+    case 4:
+        resultImage_ = ImageProcessor::contourFindHullOpenCV(originalImage_, threshold);
+        break;
+    case 5:
+        resultImage_ = ImageProcessor::contourBoundingRectPureCpp(originalImage_, threshold);
         break;
     default:
         return;
