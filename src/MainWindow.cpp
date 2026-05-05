@@ -3,7 +3,9 @@
 #include "ImageProcessor.h"
 
 #include <QComboBox>
+#include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
@@ -12,6 +14,8 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QStatusBar>
+#include <QStringList>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -71,6 +75,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     loadButton_ = new QPushButton("Load", this);
     applyButton_ = new QPushButton("Apply", this);
     saveButton_ = new QPushButton("Save", this);
+    batchButton_ = new QPushButton("Batch Folder", this);
     applyButton_->setEnabled(false);
     saveButton_->setEnabled(false);
 
@@ -97,6 +102,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     topBar->addWidget(thresholdValueLabel_);
     topBar->addWidget(applyButton_);
     topBar->addWidget(saveButton_);
+    topBar->addWidget(batchButton_);
 
     originalLabel_ = new QLabel("Original", this);
     resultLabel_ = new QLabel("Result", this);
@@ -110,16 +116,38 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     imageRow->addWidget(originalLabel_, 1);
     imageRow->addWidget(resultLabel_, 1);
 
+    statsLabel_ = new QLabel("Pipeline: idle", this);
+    statsLabel_->setStyleSheet(
+        "font-family: monospace; color: #88ccff; padding: 2px 6px;");
+
     auto* mainLayout = new QVBoxLayout(central);
     mainLayout->addLayout(topBar);
     mainLayout->addLayout(imageRow, 1);
+    mainLayout->addWidget(statsLabel_);
 
     statusBar()->showMessage("Ready");
 
     connect(loadButton_, &QPushButton::clicked, this, &MainWindow::onLoad);
     connect(applyButton_, &QPushButton::clicked, this, &MainWindow::onApply);
     connect(saveButton_, &QPushButton::clicked, this, &MainWindow::onSave);
-    connect(thresholdSlider_, &QSlider::valueChanged, this, &MainWindow::onThresholdChanged);
+    connect(batchButton_, &QPushButton::clicked, this, &MainWindow::onBatch);
+    connect(thresholdSlider_, &QSlider::valueChanged, this,
+            &MainWindow::onThresholdChanged);
+
+    // 파이프라인 기동. 워커 스레드 3개(Load/Process/Save)가 즉시 시작된다.
+    pipeline_.start();
+
+    // 워커 스레드는 Qt 시그널을 직접 발행하지 않는다(스레드 안전성 이슈).
+    // 메인 스레드 QTimer로 통계를 폴링하여 UI를 갱신한다.
+    pollTimer_ = new QTimer(this);
+    pollTimer_->setInterval(100);
+    connect(pollTimer_, &QTimer::timeout, this, &MainWindow::pollPipeline);
+    pollTimer_->start();
+}
+
+MainWindow::~MainWindow() {
+    // 안전한 종료: 큐가 빌 때까지 기다린 뒤 join.
+    pipeline_.stop();
 }
 
 void MainWindow::onLoad() {
@@ -138,6 +166,7 @@ void MainWindow::onLoad() {
 
     originalImage_ = image;
     resultImage_ = cv::Mat();
+    lastInputPath_ = path;
     displayOriginal();
     resultLabel_->setText("Result");
     resultLabel_->setPixmap(QPixmap());
@@ -150,75 +179,125 @@ void MainWindow::onLoad() {
 }
 
 void MainWindow::onApply() {
-    if (originalImage_.empty()) {
+    if (lastInputPath_.isEmpty()) {
         return;
     }
+    // Apply 는 outputPath 를 비워둔 채 enqueue. 파이프라인은 임시 파일에
+    // 결과를 쓰고 stats.lastOutputPath 로 노출하므로, polling 시점에 그 파일을
+    // 로드해 미리보기로 표시한다.
+    pipeline::Job job;
+    job.inputPath  = lastInputPath_.toStdString();
+    job.outputPath = "";
+    job.opIndex    = opCombo_->currentIndex();
+    job.threshold  = thresholdSlider_->value();
+    job.jobId      = nextJobId_++;
+    pendingApplyJobId_ = job.jobId;
+    pipeline_.submit(job);
 
-    const int op = opCombo_->currentIndex();
-    const int threshold = thresholdSlider_->value();
-
-    switch (op) {
-    case 0:
-        resultImage_ = ImageProcessor::toGrayscale(originalImage_);
-        break;
-    case 1:
-        resultImage_ = ImageProcessor::toBinary(originalImage_, threshold);
-        break;
-    case 2: {
-        cv::Mat kernel = (cv::Mat_<float>(3, 3) <<
-                          0, -1, 0,
-                         -1, 5, -1,
-                          0, -1, 0);
-        resultImage_ = ImageProcessor::convolve(originalImage_, kernel);
-        break;
-    }
-    case 3:
-        resultImage_ = ImageProcessor::edgeDetect(originalImage_, threshold);
-        break;
-    case 4:
-        resultImage_ = ImageProcessor::contourFindHullOpenCV(originalImage_, threshold);
-        break;
-    case 5:
-        resultImage_ = ImageProcessor::contourBoundingRectPureCpp(originalImage_, threshold);
-        break;
-    default:
-        return;
-    }
-
-    if (resultImage_.empty()) {
-        QMessageBox::warning(this, "Apply failed", "Processing returned empty image.");
-        saveButton_->setEnabled(false);
-        return;
-    }
-
-    displayResult();
-    saveButton_->setEnabled(true);
-    statusBar()->showMessage(QString("Applied: %1 (threshold=%2)")
-                                 .arg(opCombo_->currentText())
-                                 .arg(threshold));
+    statusBar()->showMessage(
+        QString("Enqueued Apply (job=%1, op=%2, thr=%3)")
+            .arg(job.jobId)
+            .arg(opCombo_->currentText())
+            .arg(job.threshold));
 }
 
 void MainWindow::onSave() {
-    if (resultImage_.empty()) {
+    if (resultImage_.empty() && lastInputPath_.isEmpty()) {
         return;
     }
-
     const QString path = QFileDialog::getSaveFileName(
         this, "Save Image", "result.png",
         "PNG (*.png);;JPEG (*.jpg *.jpeg);;BMP (*.bmp)");
     if (path.isEmpty()) {
         return;
     }
+    // Save 는 항상 풀 파이프라인(Load → Process → Save)을 거치게 한다.
+    // 단일 작업이라도 처리 단계가 백그라운드 스레드에서 돌아가 UI 가 안 멈춘다.
+    pipeline::Job job;
+    job.inputPath  = lastInputPath_.toStdString();
+    job.outputPath = path.toStdString();
+    job.opIndex    = opCombo_->currentIndex();
+    job.threshold  = thresholdSlider_->value();
+    job.jobId      = nextJobId_++;
+    pipeline_.submit(job);
 
-    if (!ImageProcessor::save(path.toStdString(), resultImage_)) {
-        QMessageBox::warning(this, "Save failed", "Could not write image: " + path);
+    statusBar()->showMessage(
+        QString("Enqueued Save (job=%1) -> %2").arg(job.jobId).arg(path));
+}
+
+void MainWindow::onBatch() {
+    const QString folder = QFileDialog::getExistingDirectory(
+        this, "Choose input folder");
+    if (folder.isEmpty()) return;
+
+    const QString outFolder = QFileDialog::getExistingDirectory(
+        this, "Choose output folder");
+    if (outFolder.isEmpty()) return;
+
+    QDir d(folder);
+    QStringList filters;
+    filters << "*.png" << "*.jpg" << "*.jpeg" << "*.bmp" << "*.tif" << "*.tiff";
+    QFileInfoList files = d.entryInfoList(filters, QDir::Files | QDir::NoSymLinks);
+
+    if (files.isEmpty()) {
+        QMessageBox::information(this, "Batch", "No images found in folder.");
         return;
     }
-    statusBar()->showMessage("Saved: " + path);
+
+    const int op = opCombo_->currentIndex();
+    const int thr = thresholdSlider_->value();
+    int submitted = 0;
+    for (const QFileInfo& fi : files) {
+        const QString outPath = QDir(outFolder).filePath(
+            fi.completeBaseName() + "_out." + fi.suffix());
+        pipeline::Job job;
+        job.inputPath  = fi.absoluteFilePath().toStdString();
+        job.outputPath = outPath.toStdString();
+        job.opIndex    = op;
+        job.threshold  = thr;
+        job.jobId      = nextJobId_++;
+        pipeline_.submit(job);
+        ++submitted;
+    }
+    statusBar()->showMessage(
+        QString("Batch: enqueued %1 jobs (op=%2, thr=%3)")
+            .arg(submitted)
+            .arg(opCombo_->currentText())
+            .arg(thr));
 }
 
 void MainWindow::onThresholdChanged(int value) {
     thresholdValueLabel_->setText(QString::number(value));
+}
+
+void MainWindow::pollPipeline() {
+    pipeline::Stats st = pipeline_.snapshot();
+
+    statsLabel_->setText(
+        QString("Pipeline: enq=%1  load=%2  proc=%3  save=%4  fail=%5  "
+                "lastJob=%6")
+            .arg(st.enqueued)
+            .arg(st.loaded)
+            .arg(st.processed)
+            .arg(st.saved)
+            .arg(st.failed)
+            .arg(st.lastDoneJobId));
+
+    // Apply 결과 미리보기 — pendingApplyJobId 가 막 완료되면 결과 파일을 로드.
+    if (pendingApplyJobId_ >= 0 &&
+        st.lastDoneJobId >= pendingApplyJobId_ &&
+        !st.lastOutputPath.empty() &&
+        st.lastDoneJobId != lastSeenJobId_)
+    {
+        cv::Mat r = ImageProcessor::load(st.lastOutputPath);
+        if (!r.empty()) {
+            resultImage_ = r;
+            displayResult();
+            saveButton_->setEnabled(true);
+        }
+        lastSeenJobId_ = st.lastDoneJobId;
+        pendingApplyJobId_ = -1;
+    }
 }
 
 void MainWindow::displayOriginal() {

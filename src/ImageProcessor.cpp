@@ -5,6 +5,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <cstdio>
+#include <cstring>
 #include <vector>
 
 cv::Mat ImageProcessor::load(const std::string& path) {
@@ -130,6 +132,69 @@ cv::Mat ImageProcessor::contourFindHullOpenCV(const cv::Mat& src, int threshold)
                 cv::Point(10, 24), cv::FONT_HERSHEY_SIMPLEX, 0.6,
                 cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
     return display;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Pipeline 진입점 — Pipeline.cpp(C++98)에서 extern "C"로 호출된다.
+// ─────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+cv::Mat applyOperation(const cv::Mat& src, int opIndex, int threshold) {
+    switch (opIndex) {
+    case 0: return ImageProcessor::toGrayscale(src);
+    case 1: return ImageProcessor::toBinary(src, threshold);
+    case 2: {
+        cv::Mat kernel = (cv::Mat_<float>(3, 3) <<
+                          0, -1, 0, -1, 5, -1, 0, -1, 0);
+        return ImageProcessor::convolve(src, kernel);
+    }
+    case 3: return ImageProcessor::edgeDetect(src, threshold);
+    case 4: return ImageProcessor::contourFindHullOpenCV(src, threshold);
+    case 5: return ImageProcessor::contourBoundingRectPureCpp(src, threshold);
+    default: return src.clone();
+    }
+}
+
+} // anonymous namespace
+
+extern "C" int pipeline_processFile(const char* inputPath,
+                                    const char* tempPath,
+                                    int opIndex,
+                                    int threshold)
+{
+    if (!inputPath || !tempPath) return -1;
+    cv::Mat src = ImageProcessor::load(inputPath);
+    if (src.empty()) return -2;
+    cv::Mat dst = applyOperation(src, opIndex, threshold);
+    if (dst.empty()) return -3;
+    if (!ImageProcessor::save(tempPath, dst)) return -4;
+    return 0;
+}
+
+extern "C" int pipeline_moveFile(const char* tempPath,
+                                 const char* outputPath)
+{
+    if (!tempPath || !outputPath) return -1;
+    // rename은 같은 파일시스템일 때만 동작. 실패 시 byte-copy로 폴백.
+    if (std::rename(tempPath, outputPath) == 0) return 0;
+
+    std::FILE* in = std::fopen(tempPath, "rb");
+    if (!in) return -2;
+    std::FILE* out = std::fopen(outputPath, "wb");
+    if (!out) { std::fclose(in); return -3; }
+    char buf[64 * 1024];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (std::fwrite(buf, 1, n, out) != n) {
+            std::fclose(in); std::fclose(out);
+            return -4;
+        }
+    }
+    std::fclose(in);
+    std::fclose(out);
+    std::remove(tempPath);
+    return 0;
 }
 
 cv::Mat ImageProcessor::contourBoundingRectPureCpp(const cv::Mat& src,

@@ -23,18 +23,25 @@ endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
 find_package(OpenCV REQUIRED)
+# Threads::Threads -> POSIX pthread on macOS/Linux.
+# Pipeline.cpp uses pthread_* directly; this target exports the right
+# compile/link flags (-pthread) without us hardcoding them.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 
 set(SOURCES
     src/main.cpp
     src/MainWindow.cpp
     src/ImageProcessor.cpp
     src/PureCV.cpp
+    src/Pipeline.cpp
 )
 
 set(HEADERS
     src/MainWindow.h
     src/ImageProcessor.h
     src/PureCV.h
+    src/Pipeline.h
 )
 
 qt_add_executable(ImageProcessor
@@ -49,7 +56,7 @@ qt_add_executable(ImageProcessor
 # we additionally inject the flag directly. -Wno-deprecated silences
 # warnings that fire on perfectly legal C++98 idioms when mixed with
 # the modern toolchain headers.
-set_source_files_properties(src/PureCV.cpp PROPERTIES
+set_source_files_properties(src/PureCV.cpp src/Pipeline.cpp PROPERTIES
     CXX_STANDARD 98
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
@@ -61,6 +68,7 @@ set_source_files_properties(src/PureCV.cpp PROPERTIES
 target_link_libraries(ImageProcessor
     PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets
     PRIVATE ${OpenCV_LIBS}
+    PRIVATE Threads::Threads
 )
 
 target_include_directories(ImageProcessor PRIVATE
